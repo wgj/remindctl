@@ -172,16 +172,29 @@ public final class RemindersDB {
 
     try exec(sql: "BEGIN IMMEDIATE")
     do {
-      // Setting checksum NULL seems to allow Reminders to recompute.
+      // Write memberships.
+      // NOTE: There is a checksum column; we don't yet know Apple's checksum algorithm.
+      // Instead, we (a) write the updated JSON, (b) mark the list/CloudKit state dirty so Reminders should re-derive and sync.
       try exec(
-        sql: "UPDATE ZREMCDBASELIST SET ZMEMBERSHIPSOFREMINDERSINSECTIONSASDATA = ?, ZMEMBERSHIPSOFREMINDERSINSECTIONSCHECKSUM = NULL WHERE Z_PK = ?",
+        sql: "UPDATE ZREMCDBASELIST SET ZMEMBERSHIPSOFREMINDERSINSECTIONSASDATA = ?, ZMEMBERSHIPSOFREMINDERSINSECTIONSCHECKSUM = NULL, ZCKDIRTYFLAGS = 1 WHERE Z_PK = ?",
         bind: { stmt in
-          data.withUnsafeBytes { buf in
+          _ = data.withUnsafeBytes { buf in
             sqlite3_bind_blob(stmt, 1, buf.baseAddress, Int32(buf.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
           }
           sqlite3_bind_int64(stmt, 2, listPK)
         }
       )
+
+      // Bump CloudKit local version so sync machinery notices.
+      let ckStatePK = try resolveListCloudStatePK(listPK: listPK)
+      try exec(
+        sql: "UPDATE ZREMCKCLOUDSTATE SET ZCURRENTLOCALVERSION = ZCURRENTLOCALVERSION + 1, ZLOCALVERSIONDATE = ? WHERE Z_PK = ?",
+        bind: { stmt in
+          sqlite3_bind_double(stmt, 1, Date().timeIntervalSinceReferenceDate)
+          sqlite3_bind_int64(stmt, 2, ckStatePK)
+        }
+      )
+
       try exec(sql: "COMMIT")
     } catch {
       _ = try? exec(sql: "ROLLBACK")
@@ -268,6 +281,19 @@ public final class RemindersDB {
       map[memberID.lowercased()] = groupID
     }
     return map
+  }
+
+  private func resolveListCloudStatePK(listPK: Int64) throws -> Int64 {
+    let sql = "SELECT ZCKCLOUDSTATE FROM ZREMCDBASELIST WHERE Z_PK = ? LIMIT 1"
+    let rows = try query(sql: sql, bind: { stmt in
+      sqlite3_bind_int64(stmt, 1, listPK)
+    }) { stmt in
+      sqlite3_column_int64(stmt, 0)
+    }
+    guard let pk = rows.first, pk != 0 else {
+      throw RemindersDBError.invalidData("Missing CloudKit state for list")
+    }
+    return pk
   }
 
   private func resolveSectionID(listPK: Int64, name: String) throws -> String? {
