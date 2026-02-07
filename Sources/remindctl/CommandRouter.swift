@@ -20,6 +20,7 @@ struct CommandRouter {
       StatusCommand.spec,
       AuthorizeCommand.spec,
       BoardCommand.spec,
+      BoardMoveCommand.spec,
     ]
     let descriptor = CommandDescriptor(
       name: rootName,

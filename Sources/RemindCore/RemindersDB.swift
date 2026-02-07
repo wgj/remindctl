@@ -7,6 +7,10 @@ public enum RemindersDBError: LocalizedError {
   case queryFailed(String)
   case listNotFound(String)
   case invalidData(String)
+  case ambiguousTitle(String, matches: [String])
+  case reminderNotFound(String)
+  case sectionNotFound(String)
+  case readOnly
 
   public var errorDescription: String? {
     switch self {
@@ -20,6 +24,14 @@ public enum RemindersDBError: LocalizedError {
       return "List not found in Reminders DB: \"\(name)\""
     case .invalidData(let msg):
       return "Invalid Reminders DB data: \(msg)"
+    case .ambiguousTitle(let title, let matches):
+      return "Multiple reminders matched title \"\(title)\": \(matches.joined(separator: ", "))"
+    case .reminderNotFound(let title):
+      return "Reminder not found: \"\(title)\""
+    case .sectionNotFound(let section):
+      return "Section not found: \"\(section)\""
+    case .readOnly:
+      return "Reminders DB is opened read-only"
     }
   }
 }
@@ -32,11 +44,11 @@ public final class RemindersDB {
 
   private let db: OpaquePointer
   public let store: StoreInfo
+  private let readOnly: Bool
 
-  public init(store: StoreInfo) throws {
+  public init(store: StoreInfo, readOnly: Bool = true) throws {
     var ptr: OpaquePointer?
-    // Open read-only; allow immutable to avoid WAL headaches when we copy.
-    let flags = SQLITE_OPEN_READONLY
+    let flags = readOnly ? SQLITE_OPEN_READONLY : (SQLITE_OPEN_READWRITE)
     if sqlite3_open_v2(store.path, &ptr, flags, nil) != SQLITE_OK {
       let msg = String(cString: sqlite3_errmsg(ptr))
       sqlite3_close(ptr)
@@ -44,6 +56,10 @@ public final class RemindersDB {
     }
     self.db = ptr!
     self.store = store
+    self.readOnly = readOnly
+
+    // Be polite if Reminders.app has the DB locked.
+    sqlite3_busy_timeout(self.db, 2500)
   }
 
   deinit {
@@ -105,6 +121,72 @@ public final class RemindersDB {
     }
 
     return BoardView(listName: listName, sections: sections, cards: cards)
+  }
+
+  /// Move a reminder (identified by exact title match) into a section (identified by exact name match).
+  ///
+  /// WARNING: This writes to the Reminders.app local database. Keep backups.
+  public func move(title: String, inList listName: String, toSection sectionName: String?) throws {
+    guard !readOnly else { throw RemindersDBError.readOnly }
+
+    let listPK = try resolveListPK(name: listName)
+
+    // Resolve reminder UUID(s) by title
+    let reminderIDs = try resolveReminderIDs(listPK: listPK, title: title)
+    if reminderIDs.isEmpty {
+      throw RemindersDBError.reminderNotFound(title)
+    }
+    if reminderIDs.count > 1 {
+      throw RemindersDBError.ambiguousTitle(title, matches: reminderIDs)
+    }
+    let reminderID = reminderIDs[0]
+
+    // Resolve section UUID by name (or nil => unsectioned)
+    var sectionID: String? = nil
+    if let sectionName {
+      sectionID = try resolveSectionID(listPK: listPK, name: sectionName)
+      if sectionID == nil {
+        throw RemindersDBError.sectionNotFound(sectionName)
+      }
+    }
+
+    // Update memberships JSON
+    var root = try fetchMembershipJSONRoot(listPK: listPK)
+    var memberships = (root["memberships"] as? [[String: Any]]) ?? []
+
+    memberships.removeAll { m in
+      (m["memberID"] as? String)?.lowercased() == reminderID.lowercased()
+    }
+
+    if let sectionID {
+      memberships.append([
+        "modifiedOn": Date().timeIntervalSinceReferenceDate,
+        "groupID": sectionID.uppercased(),
+        "memberID": reminderID.uppercased(),
+      ])
+    }
+
+    root["memberships"] = memberships
+
+    let data = try JSONSerialization.data(withJSONObject: root, options: [])
+
+    try exec(sql: "BEGIN IMMEDIATE")
+    do {
+      // Setting checksum NULL seems to allow Reminders to recompute.
+      try exec(
+        sql: "UPDATE ZREMCDBASELIST SET ZMEMBERSHIPSOFREMINDERSINSECTIONSASDATA = ?, ZMEMBERSHIPSOFREMINDERSINSECTIONSCHECKSUM = NULL WHERE Z_PK = ?",
+        bind: { stmt in
+          data.withUnsafeBytes { buf in
+            sqlite3_bind_blob(stmt, 1, buf.baseAddress, Int32(buf.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+          }
+          sqlite3_bind_int64(stmt, 2, listPK)
+        }
+      )
+      try exec(sql: "COMMIT")
+    } catch {
+      _ = try? exec(sql: "ROLLBACK")
+      throw error
+    }
   }
 
   // MARK: - Queries
@@ -173,19 +255,8 @@ public final class RemindersDB {
   }
 
   private func fetchMembershipMap(listPK: Int64) throws -> [String: String] {
-    // ZREMCDBASELIST.ZMEMBERSHIPSOFREMINDERSINSECTIONSASDATA is UTF-8 JSON.
-    let sql = "SELECT ZMEMBERSHIPSOFREMINDERSINSECTIONSASDATA FROM ZREMCDBASELIST WHERE Z_PK = ? LIMIT 1"
-    let blobs = try query(sql: sql, bind: { stmt in
-      sqlite3_bind_int64(stmt, 1, listPK)
-    }) { stmt in
-      columnBlob(stmt, index: 0)
-    }
-
-    guard let data = blobs.first ?? nil else {
-      return [:]
-    }
-    let obj = try JSONSerialization.jsonObject(with: data)
-    guard let dict = obj as? [String: Any], let memberships = dict["memberships"] as? [[String: Any]] else {
+    let dict = try fetchMembershipJSONRoot(listPK: listPK)
+    guard let memberships = dict["memberships"] as? [[String: Any]] else {
       throw RemindersDBError.invalidData("Unexpected memberships JSON")
     }
 
@@ -197,6 +268,64 @@ public final class RemindersDB {
       map[memberID.lowercased()] = groupID
     }
     return map
+  }
+
+  private func resolveSectionID(listPK: Int64, name: String) throws -> String? {
+    let sql = "SELECT ZIDENTIFIER FROM ZREMCDBASESECTION WHERE ZLIST = ? AND ZDISPLAYNAME = ? LIMIT 1"
+    let rows = try query(sql: sql, bind: { stmt in
+      sqlite3_bind_int64(stmt, 1, listPK)
+      let destructor = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+      sqlite3_bind_text(stmt, 2, name, -1, destructor)
+    }) { stmt in
+      columnUUID(stmt, index: 0)
+    }
+    return rows.first ?? nil
+  }
+
+  private func resolveReminderIDs(listPK: Int64, title: String) throws -> [String] {
+    let sql = "SELECT ZIDENTIFIER FROM ZREMCDREMINDER WHERE ZLIST = ? AND ZTITLE = ?"
+    return try query(sql: sql, bind: { stmt in
+      sqlite3_bind_int64(stmt, 1, listPK)
+      let destructor = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+      sqlite3_bind_text(stmt, 2, title, -1, destructor)
+    }) { stmt in
+      columnUUID(stmt, index: 0) ?? ""
+    }.filter { !$0.isEmpty }
+  }
+
+  private func fetchMembershipJSONRoot(listPK: Int64) throws -> [String: Any] {
+    // ZREMCDBASELIST.ZMEMBERSHIPSOFREMINDERSINSECTIONSASDATA is UTF-8 JSON.
+    let sql = "SELECT ZMEMBERSHIPSOFREMINDERSINSECTIONSASDATA FROM ZREMCDBASELIST WHERE Z_PK = ? LIMIT 1"
+    let blobs = try query(sql: sql, bind: { stmt in
+      sqlite3_bind_int64(stmt, 1, listPK)
+    }) { stmt in
+      columnBlob(stmt, index: 0)
+    }
+
+    guard let data = blobs.first ?? nil else {
+      return ["minimumSupportedVersion": 0, "memberships": []]
+    }
+
+    let obj = try JSONSerialization.jsonObject(with: data)
+    guard let dict = obj as? [String: Any] else {
+      throw RemindersDBError.invalidData("Unexpected memberships JSON root")
+    }
+    return dict
+  }
+
+  private func exec(sql: String, bind: ((OpaquePointer) -> Void)? = nil) throws {
+    var stmt: OpaquePointer?
+    if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) != SQLITE_OK {
+      throw RemindersDBError.queryFailed(String(cString: sqlite3_errmsg(db)))
+    }
+    defer { sqlite3_finalize(stmt) }
+    if let stmt, let bind {
+      bind(stmt)
+    }
+    let rc = sqlite3_step(stmt)
+    guard rc == SQLITE_DONE else {
+      throw RemindersDBError.queryFailed(String(cString: sqlite3_errmsg(db)))
+    }
   }
 
   // MARK: - SQLite helpers
