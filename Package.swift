@@ -17,6 +17,7 @@ let package = Package(
       dependencies: [],
       linkerSettings: [
         .linkedFramework("EventKit"),
+        .linkedLibrary("sqlite3"),
       ]
     ),
     .executableTarget(
@@ -50,6 +51,5 @@ let package = Package(
         "RemindCore",
       ]
     ),
-  ],
-  swiftLanguageModes: [.v6]
+  ]
 )
