@@ -123,85 +123,6 @@ public final class RemindersDB {
     return BoardView(listName: listName, sections: sections, cards: cards)
   }
 
-  /// Move a reminder (identified by exact title match) into a section (identified by exact name match).
-  ///
-  /// WARNING: This writes to the Reminders.app local database. Keep backups.
-  public func move(title: String, inList listName: String, toSection sectionName: String?) throws {
-    guard !readOnly else { throw RemindersDBError.readOnly }
-
-    let listPK = try resolveListPK(name: listName)
-
-    // Resolve reminder UUID(s) by title
-    let reminderIDs = try resolveReminderIDs(listPK: listPK, title: title)
-    if reminderIDs.isEmpty {
-      throw RemindersDBError.reminderNotFound(title)
-    }
-    if reminderIDs.count > 1 {
-      throw RemindersDBError.ambiguousTitle(title, matches: reminderIDs)
-    }
-    let reminderID = reminderIDs[0]
-
-    // Resolve section UUID by name (or nil => unsectioned)
-    var sectionID: String? = nil
-    if let sectionName {
-      sectionID = try resolveSectionID(listPK: listPK, name: sectionName)
-      if sectionID == nil {
-        throw RemindersDBError.sectionNotFound(sectionName)
-      }
-    }
-
-    // Update memberships JSON
-    var root = try fetchMembershipJSONRoot(listPK: listPK)
-    var memberships = (root["memberships"] as? [[String: Any]]) ?? []
-
-    memberships.removeAll { m in
-      (m["memberID"] as? String)?.lowercased() == reminderID.lowercased()
-    }
-
-    if let sectionID {
-      memberships.append([
-        "modifiedOn": Date().timeIntervalSinceReferenceDate,
-        "groupID": sectionID.uppercased(),
-        "memberID": reminderID.uppercased(),
-      ])
-    }
-
-    root["memberships"] = memberships
-
-    let data = try JSONSerialization.data(withJSONObject: root, options: [])
-
-    try exec(sql: "BEGIN IMMEDIATE")
-    do {
-      // Write memberships.
-      // NOTE: There is a checksum column; we don't yet know Apple's checksum algorithm.
-      // Instead, we (a) write the updated JSON, (b) mark the list/CloudKit state dirty so Reminders should re-derive and sync.
-      try exec(
-        sql: "UPDATE ZREMCDBASELIST SET ZMEMBERSHIPSOFREMINDERSINSECTIONSASDATA = ?, ZMEMBERSHIPSOFREMINDERSINSECTIONSCHECKSUM = NULL, ZCKDIRTYFLAGS = 1 WHERE Z_PK = ?",
-        bind: { stmt in
-          _ = data.withUnsafeBytes { buf in
-            sqlite3_bind_blob(stmt, 1, buf.baseAddress, Int32(buf.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
-          }
-          sqlite3_bind_int64(stmt, 2, listPK)
-        }
-      )
-
-      // Bump CloudKit local version so sync machinery notices.
-      let ckStatePK = try resolveListCloudStatePK(listPK: listPK)
-      try exec(
-        sql: "UPDATE ZREMCKCLOUDSTATE SET ZCURRENTLOCALVERSION = ZCURRENTLOCALVERSION + 1, ZLOCALVERSIONDATE = ? WHERE Z_PK = ?",
-        bind: { stmt in
-          sqlite3_bind_double(stmt, 1, Date().timeIntervalSinceReferenceDate)
-          sqlite3_bind_int64(stmt, 2, ckStatePK)
-        }
-      )
-
-      try exec(sql: "COMMIT")
-    } catch {
-      _ = try? exec(sql: "ROLLBACK")
-      throw error
-    }
-  }
-
   // MARK: - Queries
 
   private func resolveListPK(name: String) throws -> Int64 {
@@ -223,13 +144,38 @@ public final class RemindersDB {
   private func fetchSections(listPK: Int64) throws -> [BoardSection] {
     // ZREMCDBASESECTION: ZDISPLAYNAME, ZIDENTIFIER (16-byte UUID blob), ZLIST
     let sql = "SELECT ZDISPLAYNAME, ZIDENTIFIER FROM ZREMCDBASESECTION WHERE ZLIST = ? ORDER BY Z_PK ASC"
-    return try query(sql: sql, bind: { stmt in
+    let sections = try query(sql: sql, bind: { stmt in
       sqlite3_bind_int64(stmt, 1, listPK)
     }) { stmt in
       let name = columnText(stmt, index: 0) ?? ""
       let uuid = columnUUID(stmt, index: 1) ?? ""
       return BoardSection(id: uuid, name: name)
     }
+
+    // Try to respect section ordering data if present (forward-compatible).
+    do {
+      if let orderedIDs = try fetchSectionOrdering(listPK: listPK), !orderedIDs.isEmpty {
+        let map = Dictionary(uniqueKeysWithValues: sections.map { ($0.id.lowercased(), $0) })
+        var out: [BoardSection] = []
+        var seen = Set<String>()
+        for id in orderedIDs {
+          let key = id.lowercased()
+          if let s = map[key] {
+            out.append(s)
+            seen.insert(key)
+          }
+        }
+        // Append any sections not covered by ordering data.
+        for s in sections where !seen.contains(s.id.lowercased()) {
+          out.append(s)
+        }
+        return out
+      }
+    } catch {
+      // Ignore ordering data if format changed.
+    }
+
+    return sections
   }
 
   private struct RawCard {
@@ -268,9 +214,15 @@ public final class RemindersDB {
   }
 
   private func fetchMembershipMap(listPK: Int64) throws -> [String: String] {
-    let dict = try fetchMembershipJSONRoot(listPK: listPK)
+    let dict: [String: Any]
+    do {
+      dict = try fetchMembershipJSONRoot(listPK: listPK)
+    } catch {
+      // Best-effort: if format changes, return empty map rather than fail the whole command.
+      return [:]
+    }
     guard let memberships = dict["memberships"] as? [[String: Any]] else {
-      throw RemindersDBError.invalidData("Unexpected memberships JSON")
+      return [:]
     }
 
     var map: [String: String] = [:]
@@ -294,6 +246,67 @@ public final class RemindersDB {
       throw RemindersDBError.invalidData("Missing CloudKit state for list")
     }
     return pk
+  }
+
+  private func bumpListMergeableToken(listPK: Int64, key: String, now: Double) throws {
+    let sql = "SELECT ZRESOLUTIONTOKENMAP_V3_JSONDATA FROM ZREMCDBASELIST WHERE Z_PK = ? LIMIT 1"
+    let blobs = try query(sql: sql, bind: { stmt in
+      sqlite3_bind_int64(stmt, 1, listPK)
+    }) { stmt in
+      columnBlob(stmt, index: 0)
+    }
+    guard let data = blobs.first ?? nil else { return }
+
+    let obj = try JSONSerialization.jsonObject(with: data)
+    guard var dict = obj as? [String: Any], var map = dict["map"] as? [String: Any] else { return }
+
+    guard var entry = map[key] as? [String: Any] else { return }
+    let counter = (entry["counter"] as? Int ?? 0) + 1
+    entry["counter"] = counter
+    entry["modificationTime"] = now
+    map[key] = entry
+
+    dict["map"] = map
+    let out = try JSONSerialization.data(withJSONObject: dict, options: [])
+
+    try exec(
+      sql: "UPDATE ZREMCDBASELIST SET ZRESOLUTIONTOKENMAP_V3_JSONDATA = ?, Z_OPT = Z_OPT + 2 WHERE Z_PK = ?",
+      bind: { stmt in
+        _ = out.withUnsafeBytes { buf in
+          sqlite3_bind_blob(stmt, 1, buf.baseAddress, Int32(buf.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+        }
+        sqlite3_bind_int64(stmt, 2, listPK)
+      }
+    )
+  }
+
+  private func bumpReminderCloudState(listPK: Int64, reminderID: String, now: Double) throws {
+    // Resolve reminder Z_PK by UUID string (reminderID is UUID string)
+    let sql = "SELECT Z_PK FROM ZREMCDREMINDER WHERE ZLIST = ? AND lower(hex(ZIDENTIFIER)) = lower(replace(?, '-', '')) LIMIT 1"
+    let rows = try query(sql: sql, bind: { stmt in
+      sqlite3_bind_int64(stmt, 1, listPK)
+      let destructor = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+      sqlite3_bind_text(stmt, 2, reminderID, -1, destructor)
+    }) { stmt in
+      sqlite3_column_int64(stmt, 0)
+    }
+    guard let reminderPK = rows.first, reminderPK != 0 else { return }
+
+    // Find cloudstate row for this reminder.
+    let csRows = try query(sql: "SELECT Z_PK FROM ZREMCKCLOUDSTATE WHERE ZREMINDER = ? LIMIT 1", bind: { stmt in
+      sqlite3_bind_int64(stmt, 1, reminderPK)
+    }) { stmt in
+      sqlite3_column_int64(stmt, 0)
+    }
+    guard let csPK = csRows.first, csPK != 0 else { return }
+
+    try exec(
+      sql: "UPDATE ZREMCKCLOUDSTATE SET ZCURRENTLOCALVERSION = ZCURRENTLOCALVERSION + 2, ZLATESTVERSIONSYNCEDTOCLOUD = ZLATESTVERSIONSYNCEDTOCLOUD + 2, ZLOCALVERSIONDATE = ? WHERE Z_PK = ?",
+      bind: { stmt in
+        sqlite3_bind_double(stmt, 1, now)
+        sqlite3_bind_int64(stmt, 2, csPK)
+      }
+    )
   }
 
   private func resolveSectionID(listPK: Int64, name: String) throws -> String? {
@@ -320,7 +333,8 @@ public final class RemindersDB {
   }
 
   private func fetchMembershipJSONRoot(listPK: Int64) throws -> [String: Any] {
-    // ZREMCDBASELIST.ZMEMBERSHIPSOFREMINDERSINSECTIONSASDATA is UTF-8 JSON.
+    // ZREMCDBASELIST.ZMEMBERSHIPSOFREMINDERSINSECTIONSASDATA is JSON today, but
+    // treat it as an opaque blob and attempt multiple decoders for forward compatibility.
     let sql = "SELECT ZMEMBERSHIPSOFREMINDERSINSECTIONSASDATA FROM ZREMCDBASELIST WHERE Z_PK = ? LIMIT 1"
     let blobs = try query(sql: sql, bind: { stmt in
       sqlite3_bind_int64(stmt, 1, listPK)
@@ -332,11 +346,47 @@ public final class RemindersDB {
       return ["minimumSupportedVersion": 0, "memberships": []]
     }
 
-    let obj = try JSONSerialization.jsonObject(with: data)
-    guard let dict = obj as? [String: Any] else {
-      throw RemindersDBError.invalidData("Unexpected memberships JSON root")
-    }
+    let dict = try decodeDictionary(from: data)
     return dict
+  }
+
+  private func fetchSectionOrdering(listPK: Int64) throws -> [String]? {
+    // ZREMCDBASELIST.ZSECTIONIDSORDERINGASDATA holds a JSON/plist blob with orderedIdentifiers.
+    let sql = "SELECT ZSECTIONIDSORDERINGASDATA FROM ZREMCDBASELIST WHERE Z_PK = ? LIMIT 1"
+    let blobs = try query(sql: sql, bind: { stmt in
+      sqlite3_bind_int64(stmt, 1, listPK)
+    }) { stmt in
+      columnBlob(stmt, index: 0)
+    }
+
+    guard let data = blobs.first ?? nil else { return nil }
+    let dict = try decodeDictionary(from: data)
+    guard let ordered = dict["orderedIdentifiers"] as? [String] else { return nil }
+    return ordered
+  }
+
+  private func decodeDictionary(from data: Data) throws -> [String: Any] {
+    // Try JSON first
+    do {
+      let obj = try JSONSerialization.jsonObject(with: data)
+      if let dict = obj as? [String: Any] {
+        return dict
+      }
+    } catch {
+      // fallthrough
+    }
+
+    // Try property list (binary or XML)
+    do {
+      let obj = try PropertyListSerialization.propertyList(from: data, options: [], format: nil)
+      if let dict = obj as? [String: Any] {
+        return dict
+      }
+    } catch {
+      // fallthrough
+    }
+
+    throw RemindersDBError.invalidData("Unsupported blob format")
   }
 
   private func exec(sql: String, bind: ((OpaquePointer) -> Void)? = nil) throws {

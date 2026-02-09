@@ -6,8 +6,8 @@ enum BoardCommand {
   static var spec: CommandSpec {
     CommandSpec(
       name: "board",
-      abstract: "Kanban-style view (sections) for a list (experimental)",
-      discussion: "Reads Reminders.app section metadata from the local Reminders database. This is experimental and may break on macOS updates.",
+      abstract: "Section view for a list (experimental)",
+      discussion: "Reads Reminders.app section metadata from the local Reminders database (read-only). This is experimental and may break on macOS updates.",
       signature: CommandSignatures.withRuntimeFlags(
         CommandSignature(
           arguments: [
